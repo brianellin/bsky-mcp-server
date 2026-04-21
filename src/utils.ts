@@ -1,4 +1,4 @@
-import { AtpAgent } from "@atproto/api";
+import { Agent } from "@atproto/api";
 import { RichText } from '@atproto/api'
 
 
@@ -70,7 +70,57 @@ export interface McpErrorResponse {
   [key: string]: unknown;
 }
 
+export function mcpLog(message: string): void {
+  if (process.env.LOG_RESPONSES === 'true') {
+    // See https://modelcontextprotocol.io/docs/tools/debugging - we should use the server.sendLoggingMessage method, but it is not working for some reason
+    console.error(message);
+  }
+}
 
+/**
+ * Defense in depth against content-based tool-output rejection.
+ *
+ * Anthropic publishes a canary string whose sole purpose is to trip its
+ * safety classifiers — `ANTHROPIC_MAGIC_STRING_TRIGGER_REFUSAL_` followed
+ * by a hex digest. When a Bluesky user slips one into a bio, a post, a
+ * profile description, etc., any tool that surfaces that text back
+ * through Claude produces an empty/redacted tool_result client-side,
+ * which appears to the user as a 60s "timed out" with no content.
+ *
+ * Since this server relays arbitrary user-generated content, one cheeky
+ * follow is enough to break tools like `get-follows`, `get-profile`,
+ * `get-timeline-posts`, etc. Scrub the literal pattern at the response
+ * boundary so it can't reach the classifier. This is not a general
+ * censorship hook — it targets exactly the published canary.
+ */
+const REFUSAL_CANARY_RE = /ANTHROPIC_MAGIC_STRING_TRIGGER_REFUSAL_[A-Za-z0-9]+/g;
+
+export function redactRefusalCanary(text: string): string {
+  return text.replace(REFUSAL_CANARY_RE, '[redacted: refusal-trigger canary]');
+}
+
+export function mcpErrorResponse(message: string): McpErrorResponse {
+  const scrubbed = redactRefusalCanary(message);
+  mcpLog(scrubbed);
+  return {
+    isError: true,
+    content: [{
+      type: "text",
+      text: scrubbed
+    }]
+  };
+}
+
+export function mcpSuccessResponse(text: string): McpSuccessResponse {
+  const scrubbed = redactRefusalCanary(text);
+  mcpLog(scrubbed);
+  return {
+    content: [{
+      type: "text",
+      text: scrubbed
+    }]
+  };
+}
 
 
 /**
@@ -159,7 +209,7 @@ export function formatSummaryText(postsCount: number, entityType: string = 'feed
  * @returns The feed/list information or null if invalid
  */
 export async function validateUri(
-  agent: AtpAgent, 
+  agent: Agent, 
   uri: string, 
   type: 'feed' | 'list'
 ): Promise<any | null> {
@@ -251,10 +301,10 @@ export function parseBskyUrl(url: string): { handle: string, rkey: string } | nu
 /**
  * Convert a Bluesky post URL to an AT URI
  * @param url The Bluesky web URL (e.g., https://bsky.app/profile/username.bsky.social/post/postid)
- * @param agent The AtpAgent instance to use for handle resolution
+ * @param agent The Agent instance to use for handle resolution
  * @returns The AT URI or null if conversion failed
  */
-export async function convertBskyUrlToAtUri(url: string, agent: AtpAgent): Promise<string | null> {
+export async function convertBskyUrlToAtUri(url: string, agent: Agent): Promise<string | null> {
   try {
     const parsed = parseBskyUrl(url);
     if (!parsed) return null;
