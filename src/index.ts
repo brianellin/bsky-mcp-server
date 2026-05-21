@@ -22,6 +22,130 @@ import { registerPrompts } from './prompts.js';
 dotenv.config({ path: '.env' });
 dotenv.config({ path: '.env.local', override: true });
 
+// ── External embed (preview card) for create-post ───────────────────────────
+//
+// Bluesky's preview card is a separate object (app.bsky.embed.external) that
+// must be attached to the post record at compose-time. Facet detection makes
+// URLs clickable but does NOT generate a card on its own. The web/mobile app
+// fetches OG metadata + uploads a thumb when the user pastes a URL; we
+// replicate that here for the MCP tool so posts ship with cards from any
+// client wired into this server.
+//
+// Best-effort: any failure (fetch timeout, malformed HTML, oversize image,
+// upload error) silently skips the embed and lets the post go out as a bare
+// link rather than blocking the post.
+
+const OG_FETCH_TIMEOUT_MS = 5000;
+const OG_USER_AGENT = "bsky-mcp-og-preview/1.0 (+https://github.com/brianellin/bsky-mcp-server)";
+const BSKY_MAX_BLOB_BYTES = 976_560; // Bluesky blob limit is ~1 MiB; leave headroom
+
+function parseMetaContent(html: string, prop: string): string | null {
+  // Escape the colon in og:title etc. for regex safety.
+  const esc = prop.replace(/[.:*+?^${}()|[\]\\]/g, "\\$&");
+  // Two orderings: property first, content first.
+  const re1 = new RegExp(
+    `<meta[^>]+(?:property|name)\\s*=\\s*["']${esc}["'][^>]*content\\s*=\\s*["']([^"']*)["']`,
+    "i",
+  );
+  const re2 = new RegExp(
+    `<meta[^>]+content\\s*=\\s*["']([^"']*)["'][^>]*(?:property|name)\\s*=\\s*["']${esc}["']`,
+    "i",
+  );
+  const m = html.match(re1) || html.match(re2);
+  if (!m) return null;
+  return decodeEntities(m[1]).trim();
+}
+
+function parseTitleTag(html: string): string | null {
+  const m = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+  return m ? decodeEntities(m[1]).trim() : null;
+}
+
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&#x?([0-9a-fA-F]+);/g, (_, h) =>
+      String.fromCodePoint(parseInt(h, h.startsWith("x") || h.startsWith("X") ? 16 : 10)),
+    );
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = OG_FETCH_TIMEOUT_MS): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { "user-agent": OG_USER_AGENT, accept: "text/html,*/*;q=0.5", ...(init.headers || {}) },
+  });
+}
+
+async function buildExternalEmbed(rt: RichText, agent: AtpAgent): Promise<any | null> {
+  // First URL facet wins — Bluesky only renders one preview card per post.
+  const urlFeature = rt.facets
+    ?.flatMap((f: any) => f.features || [])
+    .find((feat: any) => feat?.$type === "app.bsky.richtext.facet#link");
+  const url: string | undefined = urlFeature?.uri;
+  if (!url) return null;
+
+  let html: string;
+  try {
+    const res = await fetchWithTimeout(url);
+    if (!res.ok) return null;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (!ct.includes("text/html") && !ct.includes("application/xhtml")) return null;
+    html = await res.text();
+  } catch {
+    return null;
+  }
+
+  const title =
+    parseMetaContent(html, "og:title") ||
+    parseMetaContent(html, "twitter:title") ||
+    parseTitleTag(html);
+  if (!title) return null; // bsky requires a title on external embeds
+
+  const description =
+    parseMetaContent(html, "og:description") ||
+    parseMetaContent(html, "twitter:description") ||
+    parseMetaContent(html, "description") ||
+    "";
+
+  const imageUrl =
+    parseMetaContent(html, "og:image") ||
+    parseMetaContent(html, "twitter:image") ||
+    null;
+
+  let thumb: any | undefined;
+  if (imageUrl) {
+    try {
+      const absImage = new URL(imageUrl, url).toString();
+      const imgRes = await fetchWithTimeout(absImage, { headers: { accept: "image/*" } });
+      if (imgRes.ok) {
+        const buf = new Uint8Array(await imgRes.arrayBuffer());
+        if (buf.byteLength > 0 && buf.byteLength <= BSKY_MAX_BLOB_BYTES) {
+          const mime = (imgRes.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+          const upload = await agent.uploadBlob(buf, { encoding: mime });
+          thumb = upload.data.blob;
+        }
+      }
+    } catch {
+      // No thumb is OK — text-only card still renders.
+    }
+  }
+
+  const external: any = {
+    uri: url,
+    title: title.slice(0, 300),
+    description: description.slice(0, 1000),
+  };
+  if (thumb) external.thumb = thumb;
+
+  return { $type: "app.bsky.embed.external", external };
+}
+
 // Create server instance
 const server = new McpServer({
   name: "bluesky",
@@ -231,6 +355,17 @@ server.tool(
         facets: rt.facets,
         createdAt: new Date().toISOString(),
       };
+
+      // Build app.bsky.embed.external for the first URL in the post so it
+      // renders as a preview card rather than a bare link. Without this the
+      // official Bluesky web/app shows the post but no card — facets alone
+      // make URLs clickable, embeds make them illustrated.
+      try {
+        const embed = await buildExternalEmbed(rt, agent);
+        if (embed) record.embed = embed;
+      } catch {
+        // Embed enrichment is best-effort; never block the post on it.
+      }
 
       let replyRef;
       if (replyTo) {
