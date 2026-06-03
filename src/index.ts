@@ -42,18 +42,21 @@ const BSKY_MAX_BLOB_BYTES = 976_560; // Bluesky blob limit is ~1 MiB; leave head
 function parseMetaContent(html: string, prop: string): string | null {
   // Escape the colon in og:title etc. for regex safety.
   const esc = prop.replace(/[.:*+?^${}()|[\]\\]/g, "\\$&");
+  // Back-reference the opening quote (\1) so the value can contain the
+  // *other* quote character — e.g. apostrophes inside a double-quoted
+  // attribute, which the previous `[^"']*` capture truncated at.
   // Two orderings: property first, content first.
   const re1 = new RegExp(
-    `<meta[^>]+(?:property|name)\\s*=\\s*["']${esc}["'][^>]*content\\s*=\\s*["']([^"']*)["']`,
+    `<meta[^>]+(?:property|name)\\s*=\\s*["']${esc}["'][^>]*content\\s*=\\s*(["'])([\\s\\S]*?)\\1`,
     "i",
   );
   const re2 = new RegExp(
-    `<meta[^>]+content\\s*=\\s*["']([^"']*)["'][^>]*(?:property|name)\\s*=\\s*["']${esc}["']`,
+    `<meta[^>]+content\\s*=\\s*(["'])([\\s\\S]*?)\\1[^>]*(?:property|name)\\s*=\\s*["']${esc}["']`,
     "i",
   );
   const m = html.match(re1) || html.match(re2);
   if (!m) return null;
-  return decodeEntities(m[1]).trim();
+  return decodeEntities(m[2]).trim();
 }
 
 function parseTitleTag(html: string): string | null {
