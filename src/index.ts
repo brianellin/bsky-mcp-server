@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { AtpAgent } from "@atproto/api";
+import { AtpAgent, RichText } from "@atproto/api";
 import * as dotenv from "dotenv";
 import {  
   cleanHandle,
@@ -21,6 +21,133 @@ import { registerPrompts } from './prompts.js';
 // Load environment variables
 dotenv.config({ path: '.env' });
 dotenv.config({ path: '.env.local', override: true });
+
+// ── External embed (preview card) for create-post ───────────────────────────
+//
+// Bluesky's preview card is a separate object (app.bsky.embed.external) that
+// must be attached to the post record at compose-time. Facet detection makes
+// URLs clickable but does NOT generate a card on its own. The web/mobile app
+// fetches OG metadata + uploads a thumb when the user pastes a URL; we
+// replicate that here for the MCP tool so posts ship with cards from any
+// client wired into this server.
+//
+// Best-effort: any failure (fetch timeout, malformed HTML, oversize image,
+// upload error) silently skips the embed and lets the post go out as a bare
+// link rather than blocking the post.
+
+const OG_FETCH_TIMEOUT_MS = 5000;
+const OG_USER_AGENT = "bsky-mcp-og-preview/1.0 (+https://github.com/brianellin/bsky-mcp-server)";
+const BSKY_MAX_BLOB_BYTES = 976_560; // Bluesky blob limit is ~1 MiB; leave headroom
+
+function parseMetaContent(html: string, prop: string): string | null {
+  // Escape the colon in og:title etc. for regex safety.
+  const esc = prop.replace(/[.:*+?^${}()|[\]\\]/g, "\\$&");
+  // Back-reference the opening quote (\1) so the value can contain the
+  // *other* quote character — e.g. apostrophes inside a double-quoted
+  // attribute, which the previous `[^"']*` capture truncated at.
+  // Two orderings: property first, content first.
+  const re1 = new RegExp(
+    `<meta[^>]+(?:property|name)\\s*=\\s*["']${esc}["'][^>]*content\\s*=\\s*(["'])([\\s\\S]*?)\\1`,
+    "i",
+  );
+  const re2 = new RegExp(
+    `<meta[^>]+content\\s*=\\s*(["'])([\\s\\S]*?)\\1[^>]*(?:property|name)\\s*=\\s*["']${esc}["']`,
+    "i",
+  );
+  const m = html.match(re1) || html.match(re2);
+  if (!m) return null;
+  return decodeEntities(m[2]).trim();
+}
+
+function parseTitleTag(html: string): string | null {
+  const m = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+  return m ? decodeEntities(m[1]).trim() : null;
+}
+
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&#x?([0-9a-fA-F]+);/g, (_, h) =>
+      String.fromCodePoint(parseInt(h, h.startsWith("x") || h.startsWith("X") ? 16 : 10)),
+    );
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = OG_FETCH_TIMEOUT_MS): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { "user-agent": OG_USER_AGENT, accept: "text/html,*/*;q=0.5", ...(init.headers || {}) },
+  });
+}
+
+async function buildExternalEmbed(rt: RichText, agent: AtpAgent): Promise<any | null> {
+  // First URL facet wins — Bluesky only renders one preview card per post.
+  const urlFeature = rt.facets
+    ?.flatMap((f: any) => f.features || [])
+    .find((feat: any) => feat?.$type === "app.bsky.richtext.facet#link");
+  const url: string | undefined = urlFeature?.uri;
+  if (!url) return null;
+
+  let html: string;
+  try {
+    const res = await fetchWithTimeout(url);
+    if (!res.ok) return null;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (!ct.includes("text/html") && !ct.includes("application/xhtml")) return null;
+    html = await res.text();
+  } catch {
+    return null;
+  }
+
+  const title =
+    parseMetaContent(html, "og:title") ||
+    parseMetaContent(html, "twitter:title") ||
+    parseTitleTag(html);
+  if (!title) return null; // bsky requires a title on external embeds
+
+  const description =
+    parseMetaContent(html, "og:description") ||
+    parseMetaContent(html, "twitter:description") ||
+    parseMetaContent(html, "description") ||
+    "";
+
+  const imageUrl =
+    parseMetaContent(html, "og:image") ||
+    parseMetaContent(html, "twitter:image") ||
+    null;
+
+  let thumb: any | undefined;
+  if (imageUrl) {
+    try {
+      const absImage = new URL(imageUrl, url).toString();
+      const imgRes = await fetchWithTimeout(absImage, { headers: { accept: "image/*" } });
+      if (imgRes.ok) {
+        const buf = new Uint8Array(await imgRes.arrayBuffer());
+        if (buf.byteLength > 0 && buf.byteLength <= BSKY_MAX_BLOB_BYTES) {
+          const mime = (imgRes.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+          const upload = await agent.uploadBlob(buf, { encoding: mime });
+          thumb = upload.data.blob;
+        }
+      }
+    } catch {
+      // No thumb is OK — text-only card still renders.
+    }
+  }
+
+  const external: any = {
+    uri: url,
+    title: title.slice(0, 300),
+    description: description.slice(0, 1000),
+  };
+  if (thumb) external.thumb = thumb;
+
+  return { $type: "app.bsky.embed.external", external };
+}
 
 // Create server instance
 const server = new McpServer({
@@ -222,10 +349,26 @@ server.tool(
     }
 
     try {
+      // Detect facets so #hashtags, @mentions, and URLs render as
+      // clickable rich text rather than plain text.
+      const rt = new RichText({ text });
+      await rt.detectFacets(agent);
       const record: any = {
-        text,
+        text: rt.text,
+        facets: rt.facets,
         createdAt: new Date().toISOString(),
       };
+
+      // Build app.bsky.embed.external for the first URL in the post so it
+      // renders as a preview card rather than a bare link. Without this the
+      // official Bluesky web/app shows the post but no card — facets alone
+      // make URLs clickable, embeds make them illustrated.
+      try {
+        const embed = await buildExternalEmbed(rt, agent);
+        if (embed) record.embed = embed;
+      } catch {
+        // Embed enrichment is best-effort; never block the post on it.
+      }
 
       let replyRef;
       if (replyTo) {
@@ -244,11 +387,23 @@ server.tool(
           
           const threadPost = cidResponse.data.thread as any;
           const parentCid = threadPost.post.cid;
-          
+          const parentRecord = threadPost.post.record as any;
+
+          // Thread-root resolution: if the parent is itself a reply, the new
+          // post must inherit the parent's `reply.root` so the whole conversation
+          // stays under a single tree.  Only when the parent has no `reply` field
+          // (i.e. it IS the thread root) do we use the parent itself as root.
+          // Without this, every reply past depth 2 silently re-roots and the
+          // Bluesky AppView fragments the thread into separate trees.
+          const inheritedRoot = parentRecord?.reply?.root;
+          const root = inheritedRoot
+            ? { uri: inheritedRoot.uri, cid: inheritedRoot.cid }
+            : { uri: replyTo, cid: parentCid };
+
           // Add reply information to the record
           record.reply = {
             parent: { uri: replyTo, cid: parentCid },
-            root: { uri: replyTo, cid: parentCid }
+            root,
           };
 
         } catch (error) {
